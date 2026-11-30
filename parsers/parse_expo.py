@@ -16,6 +16,7 @@ import requests
 import json
 import os
 import shutil
+import time
 import re
 from urllib.parse import urlparse, urlunparse, unquote
 
@@ -24,6 +25,30 @@ def clean_url(url):
     parsed_url = urlparse(url)
     clean_path = unquote(parsed_url.path)
     return urlunparse(parsed_url._replace(path=clean_path.strip()))
+
+
+class ServerError(Exception):
+    """RC answered with a 5xx (or not at all), so the page content is not the exposition."""
+
+
+def fetch_page(session, url, retries=3, wait_seconds=(10, 30, 60)):
+    """GET a page, retrying on 5xx and connection errors. Raises ServerError if it
+    keeps failing, so a temporary outage is never parsed as if it were the exposition.
+    4xx responses are returned as-is (callers handle missing/restricted pages)."""
+    last_problem = None
+    for attempt in range(retries + 1):
+        try:
+            response = session.get(url)
+            if response.status_code < 500:
+                return response
+            last_problem = f"status {response.status_code}"
+        except requests.RequestException as e:
+            last_problem = f"{type(e).__name__}: {e}"
+        if attempt < retries:
+            wait = wait_seconds[min(attempt, len(wait_seconds) - 1)]
+            print(f"Fetching {url} failed ({last_problem}), retrying in {wait}s...")
+            time.sleep(wait)
+    raise ServerError(f"Fetching {url} failed after {retries + 1} attempts ({last_problem})")
 
 
 # maps the internal "weave-*" page type strings to the PageType values used
@@ -56,7 +81,12 @@ def main(url, debug, download, shot, maps, force, session=None, research_folder=
     print("Parsing exposition: " + url)
     print(session)
     print("Getting exposition: " + url)
-    expo = session.get(clean_url(url))
+    try:
+        expo = fetch_page(session, clean_url(url))
+    except ServerError as e:
+        # Leave no folder behind, so the next run sees it as outdated and retries.
+        print(f"ERROR: {e}. Skipping exposition {num}, it will be retried next run.")
+        return None
     print("Parsing exposition: " + url)
     print(f"Response status: {expo.status_code}")
     parsed = BeautifulSoup(expo.content, 'html.parser')
@@ -151,7 +181,7 @@ def main(url, debug, download, shot, maps, force, session=None, research_folder=
         screenshot_entries = []
 
         for index, page in enumerate(pages):
-            subpage = session.get(clean_url(page))
+            subpage = fetch_page(session, clean_url(page))
             parsed = BeautifulSoup(subpage.content, "html.parser")
 
             pageNumber = rcPages.getPageNumber(page)
@@ -248,6 +278,12 @@ def main(url, debug, download, shot, maps, force, session=None, research_folder=
             with open(os.path.join(screenshots_base, "index.json"), "w") as index_file:
                 json.dump(index_dict, index_file, indent=2)
 
+    except ServerError as e:
+        # A page could not be fetched: don't save a half-parsed exposition with
+        # missing screenshots. Remove the folder so the next run retries it.
+        print(f"ERROR: {e}. Discarding exposition {num}, it will be retried next run.")
+        shutil.rmtree(output_folder, ignore_errors=True)
+        return None
     except Exception as e:
         error = f"An error occurred: {e}. Traceback: {traceback.format_exc()}"
         print(error)

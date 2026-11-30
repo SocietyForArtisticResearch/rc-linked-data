@@ -58,7 +58,15 @@ def smartZoom(driver):
         screen = "weave not found"
     return {"scale": scale, "size": size, "screen": screen}
 
+def hideNavigationTooltip(driver):
+    # The RC "Tip: moving the mouse cursor over the top..." popup covers the page.
+    driver.execute_script(
+        "var el = document.getElementById('navigation-tooltip');"
+        "if (el) { el.style.display = 'none'; }"
+    )
+
 def saveScreenshotAndResize(driver, path):
+    hideNavigationTooltip(driver)
     driver.save_screenshot(path)  # replaced by a function that does both.
     resizeScreenshotSimple(path)
     
