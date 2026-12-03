@@ -1,73 +1,166 @@
 from bs4 import BeautifulSoup
-import sys
+import argparse
 import json
 import requests
 import getpass
 import os
+import traceback
 from common import rc_internal_research as rcMisc
+from common.rc_logging import setup_logger
 from common.rc_session import rc_session
+from expo import rc_soup_pages as rcPages
 from parse_expo import main as parse_expo
 
 
-def print_usage():
-    usage = """
-Usage: python3 parse_rc.py <debug> <download> <shot> <maps> <force> <resume> [auth] [research_folder] [lookup]
-    
-Arguments:
-    <debug>           : Debug mode (1 for enabled, 0 for disabled).
-    <download>        : Download assets (1 for enabled, 0 for disabled).
-    <shot>            : Take screenshots (1 for enabled, 0 for disabled).
-    <maps>            : Generate visual maps (1 for enabled, 0 for disabled).
-    <force>           : Always parse an exposition, even when it has been parsed before (1 for enabled, 0 for disabled).
-    <resume>          : Update everything older than three days, even with force.
-    [auth]            : Optional. If provided, prompts for authentication (email and password).
-    [research_folder] : Optional. Path to research output folder (default: ../research/)
-    [lookup]          : Optional. Provide a url, will look for exposition links in that page and download only those.
+def build_parser():
+    parser = argparse.ArgumentParser(description="Parse Research Catalogue expositions.")
+    parser.add_argument("--debug", action="store_true", help="Enable debug mode.")
+    parser.add_argument("--download", action="store_true", help="Download media assets.")
+    parser.add_argument("--shot", action="store_true", help="Take screenshots of weaves.")
+    parser.add_argument("--maps", action="store_true", help="Generate visual tool maps.")
+    parser.add_argument("--force", action="store_true", help="Re-parse expositions even if already parsed.")
+    parser.add_argument("--resume", action="store_true", help="Update everything older than three days.")
+    parser.add_argument("--auth", action="store_true", help="Prompt for RC login credentials.")
+    parser.add_argument("--research-folder", default="../research/", help="Path to research output folder (default: ../research/).")
+    parser.add_argument("--screenshots-root", default=None, help="Root path for screenshots, stored as root/expo_id/weave_id/1.png. If omitted, screenshots are stored inside each exposition's output folder.")
+    parser.add_argument("--lookup", default=None, metavar="URL", help="Provide a URL; will look for exposition links in that page and download only those.")
+    parser.add_argument("--screenshot-ids", default=None, metavar="FILE",
+                         help="Path to a text file with one exposition id (integer) per line. Only these "
+                              "expositions are processed: their TOC is (re-)parsed and their screenshots are "
+                              "always retaken, ignoring any existing data. Other expositions are left untouched. "
+                              "Errors are printed clearly and logged to <research-folder>/logs/parse_rc.log.")
+    parser.add_argument("--log-retention-days", type=int, default=14,
+                         help="How many days of logs to keep for --screenshot-ids runs (default: 14).")
+    return parser
 
-Examples:
-    Without authentication:
-        python3 parse_rc.py 1 1 0 0 0 0 ./my_research
 
-    With authentication:
-        python3 parse_rc.py 1 1 0 0 0 0 auth ./secure_research
+def rebuild_aggregate_dicts(research_folder, rc_dict_path, advanced_research_dict_path):
+    """Rebuild rc_dict.json and rc_advanced.json from the per-exposition JSON files
+    parse_expo.py already writes to research/<id>/<id>.json, streaming straight to
+    disk one exposition at a time so the full dataset is never held in memory at
+    once (it has grown too large -- multiple GB -- to load or rebuild in one shot)."""
+    expo_ids = sorted(
+        entry.name for entry in os.scandir(research_folder)
+        if entry.is_dir() and entry.name.isdigit()
+    )
 
-    With lookup:
-        python3 parse_rc.py 1 1 0 0 0 0 auth ./secure_research lookup
-"""
-    print(usage)
+    with open(rc_dict_path, "w") as dict_file, open(advanced_research_dict_path, "w") as adv_file:
+        dict_file.write("{\n")
+        adv_file.write("{\n")
+        first = True
+        for expo_id in expo_ids:
+            expo_file = os.path.join(research_folder, expo_id, f"{expo_id}.json")
+            if not os.path.exists(expo_file):
+                continue
+            try:
+                with open(expo_file, "r") as file:
+                    expo = json.load(file)
+            except (json.JSONDecodeError, OSError) as e:
+                print(f"Skipping unreadable {expo_file}: {e}")
+                continue
+
+            if not first:
+                dict_file.write(",\n")
+                adv_file.write(",\n")
+            first = False
+
+            key = json.dumps(expo_id)
+            dict_file.write(f"{key}: ")
+            json.dump(expo, dict_file, indent=2)
+
+            adv_file.write(f"{key}: ")
+            json.dump(expo.get("meta", {}), adv_file, indent=2)
+
+        dict_file.write("\n}\n")
+        adv_file.write("\n}\n")
+
+    print(f"Rebuilt {rc_dict_path} and {advanced_research_dict_path} from {len(expo_ids)} per-exposition file(s).")
+
+
+def run_screenshot_ids(args, session, research_folder, screenshots_root):
+    logger = setup_logger(research_folder, retention_days=args.log_retention_days)
+
+    with open(args.screenshot_ids, "r") as file:
+        raw_lines = [line.strip() for line in file if line.strip()]
+
+    ids = []
+    for line in raw_lines:
+        if line.isdigit():
+            ids.append(int(line))
+        else:
+            logger.error(f"Skipping invalid exposition id in {args.screenshot_ids}: '{line}'")
+
+    logger.info(f"Re-screenshotting {len(ids)} exposition(s): {ids}")
+
+    # Reuse the locally cached internal_research.json (if present) so we don't
+    # need network access just to look up exposition URLs/metadata.
+    internal_research_path = os.path.join(research_folder, "internal_research.json")
+    id_lookup = {}
+    if os.path.exists(internal_research_path):
+        with open(internal_research_path, "r") as file:
+            for entry in json.load(file):
+                id_lookup[entry["id"]] = entry
+    else:
+        logger.warning(
+            f"No internal_research.json found in {research_folder}; exposition urls/metadata "
+            "will be resolved directly from the live site instead."
+        )
+
+    failed_ids = set()
+    for index, expo_id in enumerate(ids):
+        logger.info(f"[{index + 1}/{len(ids)}] Exposition {expo_id}: starting")
+
+        entry = id_lookup.get(expo_id)
+        try:
+            if entry:
+                url = entry["default-page"]
+                meta = dict(entry)
+            else:
+                url = rcPages.resolveDefaultPageUrl(expo_id, session)
+                meta = {}
+
+            expo = parse_expo(
+                url, args.debug, False, True, False, False, session,
+                research_folder=research_folder, screenshots_root=screenshots_root,
+                always_reparse=True, **meta
+            )
+        except Exception:
+            failed_ids.add(expo_id)
+            logger.error(f"Exposition {expo_id}: failed to process.\n{traceback.format_exc()}")
+            continue
+
+        if not expo:
+            failed_ids.add(expo_id)
+            logger.error(f"Exposition {expo_id}: no data returned (inaccessible, restricted, or removed).")
+            continue
+
+        if expo.get("error"):
+            failed_ids.add(expo_id)
+            logger.error(f"Exposition {expo_id}: TOC parsing error -- {expo['error']}")
+
+        for page_id, page_data in expo.get("pages", {}).items():
+            screenshot = page_data.get("screenshot")
+            if screenshot and not str(screenshot.get("file", "")).lower().endswith(".png"):
+                failed_ids.add(expo_id)
+                logger.error(
+                    f"Exposition {expo_id}, page {page_id}: screenshot failed -- {screenshot.get('file')}"
+                )
+
+        logger.info(f"[{index + 1}/{len(ids)}] Exposition {expo_id}: done")
+
+    logger.info(f"Finished. {len(ids) - len(failed_ids)}/{len(ids)} exposition(s) processed without errors.")
+    if failed_ids:
+        logger.error(f"Expositions with errors: {sorted(failed_ids)}")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 7:
-        print("Error: Missing required arguments.")
-        print_usage()
-        sys.exit(1)
+    args = build_parser().parse_args()
 
-    try:
-        debug = int(sys.argv[1])
-        download = int(sys.argv[2])
-        shot = int(sys.argv[3])
-        maps = int(sys.argv[4])
-        force = int(sys.argv[5])
-        resume = int(sys.argv[6])
-    except ValueError:
-        print("Error: debug, download, shot, maps, force, and resume must be integers (1 or 0).")
-        print_usage()
-        sys.exit(1)
-
-    # --- authentication & research folder handling ---
-    research_folder = "../research/"  # default
-    session = None
-
-    if len(sys.argv) > 7 and sys.argv[7] == "auth":
+    # --- session ---
+    if args.auth:
         user = input("Email: ")
         password = getpass.getpass("Password: ")
         session = rc_session(user, password)
-        if len(sys.argv) > 8:
-            research_folder = sys.argv[8]
-            lookup_arg_index = 9
-        else:
-            lookup_arg_index = 8
     else:
         session = requests.Session()
         session.headers.update({
@@ -86,54 +179,34 @@ if __name__ == "__main__":
             "Upgrade-Insecure-Requests": "1",
         })
         print("Proceeding without authentication.")
-        if len(sys.argv) > 7:
-            research_folder = sys.argv[7]
-            lookup_arg_index = 8
-        else:
-            lookup_arg_index = 7
 
-    # normalize and create research folder if missing
-    research_folder = os.path.abspath(research_folder)
+    # --- normalize paths ---
+    research_folder = os.path.abspath(args.research_folder)
     os.makedirs(research_folder, exist_ok=True)
 
+    screenshots_root = None
+    if args.screenshots_root:
+        screenshots_root = os.path.abspath(args.screenshots_root)
+        os.makedirs(screenshots_root, exist_ok=True)
+
     # --- file paths ---
+    # rc_dict.json / rc_advanced.json are aggregates rebuilt at the end of the run
+    # (see rebuild_aggregate_dicts) from the per-exposition files parse_expo.py
+    # writes to research/<id>/<id>.json. They are no longer loaded or rewritten
+    # per-exposition: this dataset has grown past what fits comfortably in memory
+    # (rc_dict.json alone is multiple GB), so loading it up front used to make the
+    # process get silently OOM-killed before printing anything.
     rc_dict_path = os.path.join(research_folder, "rc_dict.json")
     advanced_research_dict_path = os.path.join(research_folder, "rc_advanced.json")
 
-    # --- load existing dicts ---
-    try:
-        with open(rc_dict_path, "r") as file:
-            rc_dict = json.load(file)
-            print("RC dict loaded.")
-    except FileNotFoundError:
-        rc_dict = {}
-        print(f"File '{rc_dict_path}' not found. New dict created.")
-    except json.JSONDecodeError as e:
-        print(f"Error decoding JSON: {e}")
-        rc_dict = {}
-    except Exception as e:
-        print(f"An error occurred: {e}")
-        rc_dict = {}
-
-    try:
-        with open(advanced_research_dict_path, "r") as file:
-            rc_advanced = json.load(file)
-            print("RC advanced dict loaded.")
-    except FileNotFoundError:
-        rc_advanced = {}
-        print(f"File '{advanced_research_dict_path}' not found. New dict created.")
-    except json.JSONDecodeError as e:
-        print(f"Error decoding JSON: {e}")
-        rc_advanced = {}
-    except Exception as e:
-        print(f"An error occurred: {e}")
-        rc_advanced = {}
+    # --- screenshot-ids mode ---
+    if args.screenshot_ids:
+        run_screenshot_ids(args, session, research_folder, screenshots_root)
 
     # --- lookup mode ---
-    if len(sys.argv) > lookup_arg_index:
-        page_url = sys.argv[lookup_arg_index]
-        print(f"Looking for research in: {page_url}")
-        page = session.get(page_url)
+    elif args.lookup:
+        print(f"Looking for research in: {args.lookup}")
+        page = session.get(args.lookup)
         soup = BeautifulSoup(page.content, 'html.parser')
         buttons = soup.find_all('a', class_='button consult-research')
         research = [button['href'] for button in buttons]
@@ -141,26 +214,19 @@ if __name__ == "__main__":
 
         for index, url in enumerate(research):
             print(f"Processing exposition {index + 1}/{len(research)}")
-            expo = parse_expo(url, debug, download, shot, maps, force, session, research_folder=research_folder)
-            if expo:
-                rc_dict[expo["id"]] = expo
-                rc_advanced[expo["id"]] = expo["meta"]
-
-                with open(rc_dict_path, 'w') as outfile:
-                    json.dump(rc_dict, outfile, indent=2)
-                with open(advanced_research_dict_path, 'w') as outfile:
-                    json.dump(rc_advanced, outfile, indent=2)
+            parse_expo(url, args.debug, args.download, args.shot, args.maps, args.force, session,
+                       research_folder=research_folder, screenshots_root=screenshots_root)
 
     # --- internal research mode ---
     else:
-        rcMisc.getInternalResearch(research_folder, resume)
+        rcMisc.getInternalResearch(research_folder, args.resume)
         print("Using internal research")
 
-        if resume:
+        if args.resume:
             print("Resuming parsing.")
             adv_research = os.path.join(research_folder, "outdated_expositions.json")
         else:
-            if force:
+            if args.force:
                 print("Forcing re-parse of all expositions.")
                 adv_research = os.path.join(research_folder, "internal_research.json")
             else:
@@ -175,9 +241,8 @@ if __name__ == "__main__":
             print(f"Processing exposition {index + 1}/{len(research)}")
             url = exposition["default-page"]
             meta = {key: value for key, value in exposition.items()}
-            expo = parse_expo(url, debug, download, shot, maps, force, session,
-                              research_folder=research_folder, **meta)
-            if expo:
-                rc_dict[expo["id"]] = expo
-                with open(rc_dict_path, 'w') as outfile:
-                    json.dump(rc_dict, outfile, indent=2)
+            parse_expo(url, args.debug, args.download, args.shot, args.maps, args.force, session,
+                       research_folder=research_folder, screenshots_root=screenshots_root, **meta)
+
+    # --- rebuild rc_dict.json / rc_advanced.json from per-exposition files ---
+    rebuild_aggregate_dicts(research_folder, rc_dict_path, advanced_research_dict_path)
